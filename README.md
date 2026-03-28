@@ -91,14 +91,45 @@ q_faulted = apply_stuck_at_faults(q_int, stuck_0, stuck_1, sym=False, bits=4)
 
 ### Symmetric quantization (signed integers)
 
-If your quantization scheme produces signed integers (e.g. [-8, 7] for 4-bit):
+If your quantization scheme produces signed integers (e.g. [-8, 7] for 4-bit), you must pass `sym=True`:
 
 ```python
 q_int = torch.randint(-8, 8, (4096, 4096), dtype=torch.int32)
 stuck_0, stuck_1 = get_fault_mask(q_int.shape, maxq_int=15, ber=1e-3, seed=42, device="cpu")
 q_faulted = apply_stuck_at_faults(q_int, stuck_0, stuck_1, sym=True, bits=4)
-# The function handles two's complement conversion internally
 ```
+
+**Why `sym=True` is needed — the fake quantization problem:**
+
+In real hardware, the SRAM physically stores 4 bits. So `-1` in 4-bit two's complement is simply `1111` — 4 bits, correct.
+
+But this is *fake* quantization — values stay in `torch.int32` throughout. So `-1` is stored as a full 32-bit integer:
+
+```
+hardware stores:   1111                              (4 bits)
+software stores:   11111111 11111111 11111111 11111111  (32 bits, int32)
+```
+
+Now if you apply a 4-bit AND mask directly (e.g. `0b1110` = 14):
+
+```
+q        = 11111111 11111111 11111111 11111111  (-1 as int32)
+mask     = 00000000 00000000 00000000 00001110  (4-bit mask)
+q & mask = 00000000 00000000 00000000 00001110  = 14  ← WRONG
+```
+
+The hardware would have computed `1111 & 1110 = 1110` = `-2` in 4-bit signed. The software gives `14` — completely wrong because the sign bits (upper 28 bits) polluted the result.
+
+**The fix:** before applying bitwise ops, convert to the unsigned 4-bit representation (which matches exactly what hardware stores), apply the fault there, then convert back:
+
+```
+-1  →  (1 << 4) + (-1) = 15  →  1111  →  apply fault  →  convert back to signed
+-8  →  (1 << 4) + (-8) = 8   →  1000  →  apply fault  →  convert back to signed
+ 0  →  0                      →  0000  →  apply fault  →  unchanged
+ 7  →  7                      →  0111  →  apply fault  →  unchanged
+```
+
+This bridges the gap between how hardware physically stores 4-bit signed integers and how software represents them in 32 bits.
 
 ### Memory-efficient fault injection for activations
 
