@@ -1,53 +1,368 @@
 # sram-faults
 
-Stuck-at fault model for quantized neural network SRAM buffers.
+A Python package that simulates **SRAM stuck-at faults** on quantized neural network weights and activations. Models realistic hardware memory faults in systolic array accelerators — the kind that occur when SRAM cells physically degrade and get stuck at 0 or 1.
 
-Simulates hardware memory faults (stuck-at-0, stuck-at-1) on quantized integer values stored in systolic array SRAM. Models a realistic multi-bank architecture where large weight/activation matrices are time-multiplexed across a fixed number of physical banks.
+Built for research on fault-resilient LLM quantization (SpinQuant, QuIP, etc.).
+
+---
+
+## Table of Contents
+
+- [What This Models](#what-this-models)
+- [Install](#install)
+- [Quick Start](#quick-start)
+- [Core Concepts](#core-concepts)
+- [API Reference](#api-reference)
+- [Integrating into a Quantization Pipeline](#integrating-into-a-quantization-pipeline)
+- [SpinQuant Integration Example](#spinquant-integration-example)
+- [Configuration Reference](#configuration-reference)
+- [Hardware Model Details](#hardware-model-details)
+
+---
+
+## What This Models
+
+In hardware accelerators, weight matrices and activation tensors are stored in **SRAM buffers**. Physical SRAM cells can get stuck — a stuck-at-0 cell always reads 0, a stuck-at-1 cell always reads 1, regardless of what was written.
+
+This package simulates that effect on **quantized integers**:
+
+```
+Normal flow:   float W  →  quantize  →  int q  →  dequantize  →  float W'
+Faulty flow:   float W  →  quantize  →  int q  →  FAULT  →  int q'  →  dequantize  →  corrupted W'
+```
+
+Faults are applied **after** quantization and **before** dequantization — exactly what happens in hardware where the SRAM stores the quantized integer.
+
+---
 
 ## Install
 
+The package lives alongside SpinQuant. Install it in editable mode so changes take effect immediately:
+
 ```bash
-pip install -e .
+pip install -e /workspace/SpinQuant/sram-fault-model
 ```
 
-## Quick start
+Or from GitHub:
+
+```bash
+pip install git+https://github.com/ofek9993/sram-fault-model.git
+```
+
+Verify install:
 
 ```python
 from sram_faults import get_fault_mask, apply_stuck_at_faults
-
-# Generate fault masks for a weight matrix
-shape = (4096, 4096)
-stuck_0, stuck_1 = get_fault_mask(shape, maxq_int=15, ber=1e-3, seed=42, device="cuda")
-
-# Apply to quantized weights (asymmetric, 4-bit)
-faulted = apply_stuck_at_faults(q_int, stuck_0, stuck_1, sym=False, bits=4)
+print("OK")
 ```
 
-### Memory-efficient tiled application (for activations)
+---
+
+## Quick Start
+
+### Inject faults into a quantized weight matrix
+
+```python
+import torch
+from sram_faults import get_fault_mask, apply_stuck_at_faults
+
+# Suppose you have a 4-bit asymmetric quantized weight matrix
+# Values are unsigned integers in range [0, 15]
+q_int = torch.randint(0, 16, (4096, 4096), dtype=torch.int32, device="cuda")
+
+# Step 1: Generate fault masks
+#   - maxq_int = 15  (max value for 4-bit unsigned = 2^4 - 1)
+#   - ber = 1e-3     (bit error rate: 0.1% of bits are stuck)
+#   - seed = 42      (deterministic: same seed → same faults every run)
+stuck_0, stuck_1 = get_fault_mask(
+    full_shape=q_int.shape,
+    maxq_int=15,
+    ber=1e-3,
+    seed=42,
+    device="cuda",
+)
+
+# Step 2: Apply faults
+q_faulted = apply_stuck_at_faults(q_int, stuck_0, stuck_1, sym=False, bits=4)
+
+# Step 3: Dequantize as usual (your existing dequantization code)
+# W_faulted = (q_faulted - zero_point) * scale
+```
+
+### Symmetric quantization (signed integers)
+
+If your quantization scheme produces signed integers (e.g. [-8, 7] for 4-bit):
+
+```python
+q_int = torch.randint(-8, 8, (4096, 4096), dtype=torch.int32)
+stuck_0, stuck_1 = get_fault_mask(q_int.shape, maxq_int=15, ber=1e-3, seed=42, device="cpu")
+q_faulted = apply_stuck_at_faults(q_int, stuck_0, stuck_1, sym=True, bits=4)
+# The function handles two's complement conversion internally
+```
+
+### Memory-efficient fault injection for activations
+
+Activations can be huge (batch × seq_len × hidden_size). Generating a full fault mask for the entire tensor would require gigabytes of memory. Use the tiled version instead:
 
 ```python
 from sram_faults import apply_faults_tiled
 
-# Applies faults tile-by-tile without materializing the full mask
-faulted = apply_faults_tiled(q_int, ber=1e-3, seed=7777, sym=False, bits=4)
+# q_int can be any shape — last dimension is features
+# Internally tiles the fault pattern without allocating a full-size mask
+q_faulted = apply_faults_tiled(q_int, ber=1e-3, seed=7777, sym=False, bits=4)
 ```
 
-### Configuration
+---
+
+## Core Concepts
+
+### 1. Bit Error Rate (BER)
+
+`ber=1e-3` means 0.1% of all bits in the tensor are faulty. Each faulty bit is either:
+- **stuck-at-0**: always reads 0 (AND mask clears the bit)
+- **stuck-at-1**: always reads 1 (OR mask sets the bit)
+
+By default, stuck-at-0 and stuck-at-1 are equally likely (50/50 split). Use `stuck_zeros_only=True` to model only stuck-at-0.
+
+### 2. Multi-Bank Tiling
+
+Real hardware has a **fixed number of physical SRAM banks** (default: 2×2 = 4 banks, each 256×128 elements). Large matrices are time-multiplexed across these banks — tiles that reuse the same bank get the **same fault pattern** (same broken cells).
+
+```
+Matrix 1024×512 (4×4 logical tiles, 4 physical banks):
+
+Tile(0,0)→Bank0  Tile(0,1)→Bank1  Tile(0,2)→Bank0  Tile(0,3)→Bank1
+Tile(1,0)→Bank2  Tile(1,1)→Bank3  Tile(1,2)→Bank2  Tile(1,3)→Bank3
+Tile(2,0)→Bank0  Tile(2,1)→Bank1  Tile(2,2)→Bank0  Tile(2,3)→Bank1
+Tile(3,0)→Bank2  Tile(3,1)→Bank3  Tile(3,2)→Bank2  Tile(3,3)→Bank3
+```
+
+Each bank has a unique seed (`base_seed + bank_id * 1000`), so the 4 banks have independent, different fault patterns.
+
+### 3. Determinism
+
+Same `seed` + same `ber` + same `shape` → identical masks every run. This is critical for reproducible experiments. Weight faults use one fixed seed (e.g. 42) — the weight matrix is stored statically so it always sees the same faults. Activation faults use another seed (e.g. 7777) — the same bank faults appear on every forward pass (same physical cells are broken).
+
+### 4. Flicker
+
+A tiny Gaussian jitter (`FLICKER_FACTOR=0.001`) is added to fault thresholds to model physical process variation across cells. At current scale this is practically a no-op but models the real-world behavior where not every cell has exactly the same fault threshold.
+
+---
+
+## API Reference
+
+### `get_fault_mask(full_shape, maxq_int, ber, seed, device, stuck_zeros_only=False)`
+
+Main entry point. Generates stuck-at-0 and stuck-at-1 masks for a matrix.
+
+| Argument | Type | Description |
+|---|---|---|
+| `full_shape` | `tuple(int, int)` | Shape of the matrix `(rows, cols)` |
+| `maxq_int` | `int` | Max quantized integer value. For 4-bit: `15` (unsigned) or `15` (symmetric, same value) |
+| `ber` | `float` | Bit error rate, e.g. `1e-3` |
+| `seed` | `int` | RNG seed for determinism |
+| `device` | `str` or `torch.device` | `"cpu"` or `"cuda"` |
+| `stuck_zeros_only` | `bool` | If True, only generate stuck-at-0 faults |
+
+**Returns:** `(stuck_at_0, stuck_at_1)` — both `torch.int32` tensors of shape `full_shape`.
+- `stuck_at_0`: AND mask. Bits that are 0 force the output bit to 0.
+- `stuck_at_1`: OR mask. Bits that are 1 force the output bit to 1.
+
+---
+
+### `apply_stuck_at_faults(q_int, stuck_at_0_mask, stuck_at_1_mask, sym=False, bits=4)`
+
+Apply pre-computed masks to a quantized tensor.
+
+| Argument | Type | Description |
+|---|---|---|
+| `q_int` | `torch.Tensor` | Quantized integer tensor (any dtype, integer values) |
+| `stuck_at_0_mask` | `torch.Tensor` | AND mask from `get_fault_mask` |
+| `stuck_at_1_mask` | `torch.Tensor` | OR mask from `get_fault_mask` |
+| `sym` | `bool` | `True` for symmetric (signed) quantization, `False` for asymmetric (unsigned) |
+| `bits` | `int` | Number of quantization bits (e.g. `4`) |
+
+**Returns:** Faulted tensor, same dtype and shape as `q_int`.
+
+---
+
+### `apply_faults_tiled(q_int, ber, seed, sym=False, bits=4, stuck_zeros_only=False)`
+
+Memory-efficient fault injection — no full mask allocated. Use this for activations.
+
+| Argument | Type | Description |
+|---|---|---|
+| `q_int` | `torch.Tensor` | Quantized integer tensor (any shape) |
+| `ber` | `float` | Bit error rate |
+| `seed` | `int` | RNG seed |
+| `sym` | `bool` | Symmetric quantization? |
+| `bits` | `int` | Quantization bits |
+| `stuck_zeros_only` | `bool` | Only stuck-at-0 faults |
+
+**Returns:** Faulted tensor, same dtype and shape as `q_int`.
+
+---
+
+### `FaultConfig`
+
+Configuration class. Holds all fault parameters. Instantiate one per experiment.
 
 ```python
 from sram_faults import FaultConfig
 
 cfg = FaultConfig()
-cfg.configure(weight_ber=1e-3, act_ber=1e-4)
+cfg.configure(
+    weight_ber=1e-3,      # BER for weight faults
+    act_ber=1e-4,         # BER for activation faults
+    weight_seed=42,       # Seed for weight fault masks
+    act_seed=7777,        # Seed for activation fault masks
+    stuck_zeros_only=False,
+)
+
+print(cfg.enabled)    # True if any BER > 0
+print(cfg.num_banks)  # 4 (default 2×2)
+
+# Optionally override bank geometry:
 cfg.configure_banks(banks_per_row=4, banks_per_col=4)  # 16 banks
 ```
 
-## Hardware model
+---
 
-- **Multi-bank tiling**: Fixed number of physical SRAM banks (default: 2x2 = 4). Large matrices wrap around and reuse the same banks.
-- **Stuck-at faults**: Each bit cell has independent probability `ber` of being faulty. Half are stuck-at-0 (AND mask), half stuck-at-1 (OR mask).
-- **Flicker**: Tiny Gaussian jitter on fault thresholds to model process variation.
-- **Deterministic**: Same seed always produces the same fault pattern.
+### `configure_multibank(banks_per_row, banks_per_col, bank_rows, bank_cols, seed_offset)`
+
+Override the module-level bank geometry (affects `get_fault_mask` globally).
+
+```python
+from sram_faults import configure_multibank
+
+configure_multibank(
+    banks_per_row=2,
+    banks_per_col=2,
+    bank_rows=256,
+    bank_cols=128,
+    seed_offset=1000,
+)
+```
+
+---
+
+## Integrating into a Quantization Pipeline
+
+The pattern is always the same — **wrap your quantize → dequantize step**:
+
+```python
+from sram_faults import FaultConfig, get_fault_mask, apply_stuck_at_faults, apply_faults_tiled
+
+cfg = FaultConfig()
+cfg.configure(weight_ber=1e-3, act_ber=1e-3)
+
+# ── Weight quantization (called once per layer at eval time) ──────────────
+def quantize_weight_with_faults(W, bits, scale, zero_point):
+    maxq = (1 << bits) - 1
+
+    # 1. Quantize float → int
+    q_int = torch.clamp(torch.round(W / scale + zero_point), 0, maxq).to(torch.int32)
+
+    # 2. Inject faults (only if enabled)
+    if cfg.enabled and cfg.weight_ber > 0:
+        s0, s1 = get_fault_mask(q_int.shape, maxq, cfg.weight_ber, cfg.weight_seed, W.device)
+        q_int = apply_stuck_at_faults(q_int, s0, s1, sym=False, bits=bits)
+
+    # 3. Dequantize int → float
+    return (q_int.float() - zero_point) * scale
+
+
+# ── Activation quantization (called every forward pass) ──────────────────
+def quantize_activation_with_faults(x, bits, scale, zero_point):
+    maxq = (1 << bits) - 1
+
+    q_int = torch.clamp(torch.round(x / scale + zero_point), 0, maxq).to(torch.int32)
+
+    if cfg.enabled and cfg.act_ber > 0:
+        # Use tiled version — activations can be huge (batch × seq × hidden)
+        q_int = apply_faults_tiled(q_int, cfg.act_ber, cfg.act_seed, sym=False, bits=bits)
+
+    return (q_int.float() - zero_point) * scale
+```
+
+---
+
+## SpinQuant Integration Example
+
+This is how the package is integrated in [SpinQuant](https://github.com/facebookresearch/SpinQuant).
+
+### Install
+
+```bash
+pip install -e /workspace/SpinQuant/sram-fault-model
+```
+
+### Run eval with faults
+
+```bash
+torchrun --nnodes=1 --nproc_per_node=1 ptq.py \
+    --input_model meta-llama/Llama-3.2-1B \
+    --do_train False --do_eval True \
+    --per_device_eval_batch_size 4 \
+    --model_max_length 2048 \
+    --fp16 False --bf16 True \
+    --save_safetensors False \
+    --rotate --rotate_mode hadamard \
+    --optimized_rotation_path outputs/llama32_1b_clean_train/rotation/R.bin \
+    --w_bits 4 --w_rtn --w_clip \
+    --a_bits 4 --a_asym \
+    --k_bits 4 --k_asym --k_groupsize 64 \
+    --v_bits 4 --v_asym --v_groupsize 64 \
+    --weight_ber 1e-3 --act_ber 1e-3
+```
+
+### How SpinQuant uses the package
+
+**`utils/fault_injector.py`** — thin wrapper (the only file you need to look at):
+
+```python
+from sram_faults import FaultConfig, get_fault_mask, apply_stuck_at_faults, apply_faults_tiled
+
+FAULT_CFG = FaultConfig()  # global singleton, configured from CLI args in ptq.py
+
+def get_weight_fault_mask(weight_shape, bits, device, seed_override=None):
+    if FAULT_CFG.weight_ber <= 0:
+        return None
+    maxq_int = (1 << bits) - 1
+    seed = seed_override if seed_override is not None else FAULT_CFG.weight_seed
+    return get_fault_mask(weight_shape, maxq_int, FAULT_CFG.weight_ber, seed, device)
+```
+
+**`eval_utils/gptq_utils.py`** — weight fault injection during RTN:
+
+```python
+from utils.fault_injector import FAULT_CFG, get_weight_fault_mask
+
+w_fault_mask = get_weight_fault_mask(W.shape, layer_weight_bits, W.device) if FAULT_CFG.enabled else None
+q, int_weight, scale = quantizer.fake_quantize(W, fault_mask=w_fault_mask)
+```
+
+**`utils/quant_utils.py`** — activation fault injection during forward pass:
+
+```python
+from sram_faults import get_fault_mask
+# ... get_fault_mask → apply_stuck_at_faults on every activation tensor
+```
+
+---
+
+## Configuration Reference
+
+| Parameter | Default | Description |
+|---|---|---|
+| `PHYSICAL_BANKS_PER_ROW` | `2` | Physical banks per row |
+| `PHYSICAL_BANKS_PER_COL` | `2` | Physical banks per col (total: 2×2 = 4) |
+| `BANK_ROWS` | `256` | Rows per bank |
+| `BANK_COLS` | `128` | Cols per bank (32KB per bank @ 4-bit) |
+| `BANK_SEED_OFFSET` | `1000` | Seed gap between banks |
+| `FLICKER_FACTOR` | `0.001` | Physical variation jitter (practically a no-op) |
+
+---
 
 ## License
 
