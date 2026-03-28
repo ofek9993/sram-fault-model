@@ -12,11 +12,17 @@ Built for research on fault-resilient LLM quantization (SpinQuant, QuIP, etc.).
 - [Install](#install)
 - [Quick Start](#quick-start)
 - [Core Concepts](#core-concepts)
+  - [Fake Quantization — Why Weights Go int Then Back to float](#1-fake-quantization--why-weights-go-int-then-back-to-float)
+  - [How a Fault Mask is Created — Step by Step](#2-how-a-fault-mask-is-created--step-by-step)
+  - [Bit Error Rate (BER)](#3-bit-error-rate-ber)
+  - [How a Large Weight Matrix Gets a Fault Mask](#4-how-a-large-weight-matrix-gets-a-fault-mask)
+  - [Multi-Bank Tiling Diagram](#5-multi-bank-tiling-diagram)
+  - [Determinism](#6-determinism)
+  - [Flicker](#7-flicker)
 - [API Reference](#api-reference)
 - [Integrating into a Quantization Pipeline](#integrating-into-a-quantization-pipeline)
 - [SpinQuant Integration Example](#spinquant-integration-example)
 - [Configuration Reference](#configuration-reference)
-- [Hardware Model Details](#hardware-model-details)
 
 ---
 
@@ -147,17 +153,134 @@ q_faulted = apply_faults_tiled(q_int, ber=1e-3, seed=7777, sym=False, bits=4)
 
 ## Core Concepts
 
-### 1. Bit Error Rate (BER)
+### 1. Fake Quantization — Why Weights Go int Then Back to float
+
+In a real deployment, weights would be stored as integers permanently. But during research evaluation we use **fake quantization**: we simulate the effect of quantization while keeping everything in floating point for the PyTorch compute graph. The flow is:
+
+```
+float W  →  quantize  →  int q  →  [fault here]  →  dequantize  →  float W'  →  matmul
+```
+
+The quantize step:
+```python
+scale = (W.max() - W.min()) / (2**bits - 1)
+zero_point = ...
+q_int = round(W / scale + zero_point)   # float → int (integer values, stored as int32)
+```
+
+The dequantize step:
+```python
+W_reconstructed = (q_int.float() - zero_point) * scale   # int → float
+```
+
+So yes — the weights **do** temporarily become integers (stored in `int32`), the fault is applied there, then they go back to float for the actual matrix multiplication. The weight tensor stays float in memory the whole time; only a temporary `int32` copy is created, faulted, then dequantized back to float. This is what "fake" means.
+
+---
+
+### 2. How a Fault Mask is Created — Step by Step
+
+The core function is `make_fixed_stuck_mask_core` in [sram_faults/multibank.py](sram_faults/multibank.py). Here is exactly what it does:
+
+**Input:** shape `(256, 128)`, `maxq_int=15` (4-bit), `ber=1e-3`, `seed=42`
+
+**Step 1 — figure out how many bits per element:**
+```python
+bits = int(maxq_int).bit_length()   # 15 → 4 bits
+```
+
+**Step 2 — for each bit plane (bit 0, bit 1, bit 2, bit 3), independently decide which cells are faulty:**
+```python
+for b in range(bits):                                    # b = 0, 1, 2, 3
+    g.manual_seed((seed + b * 1024) & 0xFFFFFFFF)       # different seed per bit plane
+    base_vals = torch.rand(shape, generator=g)           # uniform [0, 1) for every cell
+    jitter    = torch.randn(shape) * (ber * 0.001)       # tiny noise (flicker)
+    rand_vals = base_vals + jitter
+
+    is_stuck_0 = (rand_vals < ber / 2)                  # bottom half  → stuck-at-0
+    is_stuck_1 = (rand_vals >= ber/2) & (rand_vals < ber)  # upper half → stuck-at-1
+    # cells with rand_vals >= ber  →  no fault (majority, since ber is tiny)
+```
+
+With `ber=1e-3`, roughly `0.05%` of cells per bit plane get stuck-at-0 and `0.05%` get stuck-at-1. Total across all 4 bit planes: `~0.1%` of all bits are faulty. That's your BER.
+
+**Step 3 — encode faults into AND/OR masks:**
+```python
+    stuck_at_0_mask |= ((1 - is_stuck_0) << b)   # bit=0 in mask → AND will clear it
+    stuck_at_1_mask |= (is_stuck_1 << b)          # bit=1 in mask → OR will set it
+```
+
+After the loop, `stuck_at_0_mask` has `1` everywhere except the stuck-at-0 fault positions (where it has `0`). `stuck_at_1_mask` has `1` only at the stuck-at-1 fault positions.
+
+**Step 4 — apply to the quantized integer:**
+```python
+q_faulted = (q & stuck_at_0_mask) | stuck_at_1_mask
+#             ↑ clears stuck-at-0 bits     ↑ forces stuck-at-1 bits
+```
+
+That's the entire mask generation. The random function is `torch.rand` (uniform), compared against `ber` as a threshold. Simple and fast.
+
+---
+
+### 3. Bit Error Rate (BER)
 
 `ber=1e-3` means 0.1% of all bits in the tensor are faulty. Each faulty bit is either:
 - **stuck-at-0**: always reads 0 (AND mask clears the bit)
 - **stuck-at-1**: always reads 1 (OR mask sets the bit)
 
-By default, stuck-at-0 and stuck-at-1 are equally likely (50/50 split). Use `stuck_zeros_only=True` to model only stuck-at-0.
+The BER is achieved by drawing a uniform random number `[0, 1)` per bit-cell and comparing to a threshold:
+```
+rand < ber/2          → stuck-at-0   (0.05% of cells)
+ber/2 <= rand < ber   → stuck-at-1   (0.05% of cells)
+rand >= ber           → no fault     (99.9% of cells)
+```
 
-### 2. Multi-Bank Tiling
+By default, stuck-at-0 and stuck-at-1 are equally likely (50/50 split). Use `stuck_zeros_only=True` to model only stuck-at-0 (all `ber` budget goes to stuck-at-0).
 
-Real hardware has a **fixed number of physical SRAM banks** (default: 2×2 = 4 banks, each 256×128 elements). Large matrices are time-multiplexed across these banks — tiles that reuse the same bank get the **same fault pattern** (same broken cells).
+---
+
+### 4. How a Large Weight Matrix Gets a Fault Mask
+
+A real LLM weight matrix is large — e.g. `(4096, 4096)` for LLaMA-7B. You can't just call `make_fixed_stuck_mask_core` directly on it because that assumes a single SRAM bank. Real hardware uses multiple banks.
+
+The `make_multibank_faulty_mask` function handles this:
+
+**Step 1 — figure out how many tiles are needed:**
+```python
+# Bank size = 256 rows × 128 cols
+num_tiles_row = ceil(4096 / 256) = 16
+num_tiles_col = ceil(4096 / 128) = 32
+# Total: 16 × 32 = 512 logical tiles
+```
+
+**Step 2 — generate patterns for the 4 physical banks only (not 512!):**
+```python
+for bank_id in range(4):                          # only 4 bank patterns generated
+    bank_seed = base_seed + bank_id * 1000        # bank 0: seed=42, bank 1: seed=1042, ...
+    s0, s1 = make_fixed_stuck_mask_core(
+        (256, 128), maxq_int, ber, bank_seed, device
+    )
+    bank_faults[bank_id] = (s0, s1)
+```
+
+**Step 3 — tile the 4 patterns across the full matrix with wraparound:**
+```python
+for tile_r in range(16):
+    for tile_c in range(32):
+        bank_r = tile_r % 2          # 0,1,0,1,0,1,...
+        bank_c = tile_c % 2          # 0,1,0,1,0,1,...
+        bank_id = bank_r * 2 + bank_c    # 0,1,2,3,0,1,2,3,...
+
+        s0, s1 = bank_faults[bank_id]   # reuse the same bank pattern
+
+        # Place into the full mask at the right position
+        full_mask[row_start:row_end, col_start:col_end] = s0[:actual_rows, :actual_cols]
+```
+
+The result is a `(4096, 4096)` mask built from only 4 small patterns. The same physical bank is reused 128 times (512 tiles / 4 banks). This is the hardware reality: one physical SRAM bank serves many different time slots.
+
+---
+
+### 5. Multi-Bank Tiling Diagram
 
 ```
 Matrix 1024×512 (4×4 logical tiles, 4 physical banks):
@@ -170,11 +293,15 @@ Tile(3,0)→Bank2  Tile(3,1)→Bank3  Tile(3,2)→Bank2  Tile(3,3)→Bank3
 
 Each bank has a unique seed (`base_seed + bank_id * 1000`), so the 4 banks have independent, different fault patterns.
 
-### 3. Determinism
+---
+
+### 6. Determinism
 
 Same `seed` + same `ber` + same `shape` → identical masks every run. This is critical for reproducible experiments. Weight faults use one fixed seed (e.g. 42) — the weight matrix is stored statically so it always sees the same faults. Activation faults use another seed (e.g. 7777) — the same bank faults appear on every forward pass (same physical cells are broken).
 
-### 4. Flicker
+---
+
+### 7. Flicker
 
 A tiny Gaussian jitter (`FLICKER_FACTOR=0.001`) is added to fault thresholds to model physical process variation across cells. At current scale this is practically a no-op but models the real-world behavior where not every cell has exactly the same fault threshold.
 
