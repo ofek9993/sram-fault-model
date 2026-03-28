@@ -1,0 +1,10 @@
+"""Default hardware constants for SRAM bank geometry."""
+
+PHYSICAL_BANKS_PER_ROW = 2
+PHYSICAL_BANKS_PER_COL = 2
+
+BANK_ROWS = 256
+BANK_COLS = 128
+
+BANK_SEED_OFFSET = 1000
+FLICKER_FACTOR = 0.001
