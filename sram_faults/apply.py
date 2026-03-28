@@ -39,7 +39,7 @@ def apply_stuck_at_faults(q_int, stuck_at_0_mask, stuck_at_1_mask, sym=False, bi
     """
     orig_dtype = q_int.dtype
     orig_shape = q_int.shape
-    q = q_int.to(torch.int32)
+    q = q_int.to(torch.int32).clone()
 
     if sym:
         q = torch.where(q < 0, (1 << bits) + q, q)
@@ -95,7 +95,7 @@ def apply_faults_tiled(q_int, ber, seed, sym=False, bits=4,
     orig_shape = q_int.shape
     orig_dtype = q_int.dtype
 
-    q = q_int.reshape(-1, orig_shape[-1]).to(torch.int32)
+    q = q_int.reshape(-1, orig_shape[-1]).to(torch.int32).clone()
     R, C = q.shape
 
     maxq_int = (1 << bits) - 1
